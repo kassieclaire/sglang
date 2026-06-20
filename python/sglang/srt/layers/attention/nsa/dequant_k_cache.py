@@ -2,19 +2,8 @@ import torch
 import triton
 import triton.language as tl
 
-# Ampere (SM_80/SM_86/SM_87) fallback: Triton cannot compile/load fp8e4nv
-# (E4M3) pointers on these architectures. The dequant kernels below load
-# fp8 KV-cache pointers, so on Ampere we use the pure-PyTorch reference path.
-_USE_TRITON_KERNEL = True
-if torch.cuda.is_available():
-    _major, _minor = torch.cuda.get_device_capability(0)
-    if _major < 8 or (_major == 8 and _minor < 9):
-        _USE_TRITON_KERNEL = False
-
 
 def dequantize_k_cache(quant_k_cache):
-    if not _USE_TRITON_KERNEL:
-        return _dequantize_k_cache_ref(quant_k_cache)
     return _dequantize_k_cache_fast_wrapped(quant_k_cache)
 
 
@@ -193,13 +182,6 @@ def dequantize_k_cache_paged(
     assert (
         dim_quant == 656
     ), f"dim_quant: {dim_quant} != 656 detected in dequantize_k_cache_paged"
-
-    # Ampere fallback: pure-PyTorch dequant (Triton kernel can't load fp8e4nv)
-    if not _USE_TRITON_KERNEL:
-        return _dequantize_k_cache_paged_torch(
-            quant_k_cache, page_table_1_flattened, group_size
-        )
-
     quant_k_cache = quant_k_cache.view((-1, dim_quant))
 
     # num_tokens can exceed kv_cache_size due to prefix sharing (multiple seqs share same KV slots)
@@ -246,43 +228,6 @@ def dequantize_k_cache_paged(
         DIM_ROPE=dim_rope,
     )
 
-    return output
-
-
-def _dequantize_k_cache_paged_torch(
-    quant_k_cache: torch.Tensor,
-    page_table_1_flattened: torch.Tensor,
-    group_size: int = 128,
-) -> torch.Tensor:
-    """Pure-PyTorch paged dequant (Ampere fallback). Same math as the Triton kernel."""
-    dim_quant = quant_k_cache.shape[-1]
-    quant_k_cache = quant_k_cache.view((-1, dim_quant))
-    num_tokens = page_table_1_flattened.shape[0]
-    dim_nope = 512
-    dim_rope = 64
-    num_tiles = dim_nope // group_size  # 4
-
-    output = torch.empty(
-        (num_tokens, 1, dim_nope + dim_rope),
-        dtype=torch.bfloat16,
-        device=quant_k_cache.device,
-    )
-
-    # gather the pages for each token via the page table
-    gathered = quant_k_cache[page_table_1_flattened]  # [num_tokens, dim_quant]
-    input_nope_q = gathered[:, :dim_nope]
-    input_nope_s = gathered[:, dim_nope : dim_nope + num_tiles * 4].view(torch.float32)
-    input_rope = gathered[:, dim_nope + num_tiles * 4 :].view(torch.bfloat16)
-
-    for tile_idx in range(num_tiles):
-        cur_nope = input_nope_q[
-            :, tile_idx * group_size : (tile_idx + 1) * group_size
-        ].to(torch.float32)
-        cur_scales = input_nope_s[:, tile_idx].unsqueeze(-1)
-        output[:, 0, tile_idx * group_size : (tile_idx + 1) * group_size] = (
-            cur_nope * cur_scales
-        )
-    output[:, 0, dim_nope:] = input_rope
     return output
 
 

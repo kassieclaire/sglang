@@ -7,17 +7,6 @@ from sglang.srt.layers.quantization.fp8_kernel import is_fp8_fnuz
 
 fp8_dtype = torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
 
-# Ampere (SM_80/SM_86/SM_87) has no native FP8 tensor cores and Triton cannot
-# compile `tl.float8e4nv` (E4M3) on these architectures — only fp8e4b15/fp8e5.
-# The Triton quantization kernel below uses fp8e4nv, so on Ampere we fall back
-# to the equivalent pure-PyTorch implementation (quant_to_nope_fp8_rope_bf16_pack)
-# which performs the same FP8 E4M3 quantization via torch.cast (software path).
-_USE_TRITON_KERNEL = True
-if torch.cuda.is_available():
-    _major, _minor = torch.cuda.get_device_capability(0)
-    if _major < 8 or (_major == 8 and _minor < 9):
-        _USE_TRITON_KERNEL = False
-
 
 @triton.jit
 def _quant_k_cache_fused_kernel(
@@ -83,11 +72,6 @@ def _quant_k_cache_fused_kernel(
 def quant_to_nope_fp8_rope_bf16_pack_triton(
     k_bf16: torch.Tensor,
 ) -> NopeFp8RopeBf16Pack:
-    # Ampere fallback: Triton cannot compile fp8e4nv on SM < 8.9.
-    # Use the equivalent pure-PyTorch path (same FP8 E4M3 quantization).
-    if not _USE_TRITON_KERNEL:
-        return quant_to_nope_fp8_rope_bf16_pack(k_bf16)
-
     assert k_bf16.dtype == torch.bfloat16
     num_tokens, hidden_dim = k_bf16.shape
     assert hidden_dim == 512
@@ -147,32 +131,23 @@ def quant_to_nope_fp8_rope_bf16_pack(k_bf16: torch.Tensor) -> NopeFp8RopeBf16Pac
 
     tile_size = 64
     num_tiles = dim_nope // tile_size
-    fp8_max = 448.0
 
-    x = k_nope_bf16.contiguous().view(-1, num_tiles, tile_size).float()
-
-    # Compute per-tile scale = ceil(amax / fp8_max) rounded up to power of 2.
-    # This mirrors the Triton kernel (_quant_k_cache_fused_kernel lines 59-67).
-    amax = x.abs().amax(dim=-1)  # [num_tokens, num_tiles]
-    amax = torch.clamp(amax, min=1e-8)
-    scale = amax / fp8_max  # [num_tokens, num_tiles]
-    log2_scale = torch.log2(scale)
-    ceil_log2 = torch.ceil(log2_scale)
-    scale_pow2 = torch.exp2(ceil_log2)  # the actual scale factor (power of 2)
-
-    # UE8M0 encoding: store the exponent as uint8 = ceil_log2 + 127.
-    # (Mirrors Triton kernel line 76-77: exponent = ceil_log2; scale_uint8 = exponent + 127)
-    scale_k_nope_ue8m0 = (ceil_log2 + 127).to(torch.uint8)  # [num_tokens, num_tiles]
-
-    # Quantize: x_fp8 = clamp(x / scale_pow2, fp8_min, fp8_max)
-    scale_inv = torch.exp2(-ceil_log2)  # = 1.0 / scale_pow2
-    k_nope_fp8 = torch.clamp(
-        x * scale_inv.unsqueeze(-1), -fp8_max, fp8_max
-    ).to(fp8_dtype)
-    k_nope_fp8 = k_nope_fp8.view(-1, dim_nope)
+    x = k_nope_bf16.contiguous().view(-1, num_tiles, tile_size)
+    scale = x.abs().amax(dim=-1).float() / 448.0
+    scale_pow2_fp32 = _cast_scale_inv_to_ue8m0(scale, out_dtype=torch.float32)
+    scale_k_nope_ue8m0 = scale_pow2_fp32.to(torch.float8_e8m0fnu)
+    k_nope_fp8 = (x.float() / scale_pow2_fp32.unsqueeze(-1)).to(fp8_dtype)
+    k_nope_fp8 = k_nope_fp8.view(-1, tile_size * num_tiles)
+    scale_k_nope_ue8m0 = scale_k_nope_ue8m0.view(torch.uint8)
 
     return NopeFp8RopeBf16Pack(
         k_nope_fp8=k_nope_fp8,
         k_rope_bf16=k_rope_bf16.contiguous(),
         scale_k_nope_ue8m0=scale_k_nope_ue8m0,
     )
+
+
+def _cast_scale_inv_to_ue8m0(
+    scales_inv: torch.Tensor, out_dtype=torch.float32
+) -> torch.Tensor:
+    return torch.pow(2, torch.clamp_min(scales_inv, 1e-4).log2().ceil()).to(out_dtype)

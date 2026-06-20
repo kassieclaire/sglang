@@ -6,66 +6,9 @@ from sglang.srt.layers.quantization.fp8_kernel import is_fp8_fnuz
 
 fp8_dtype = torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
 
-# Ampere (SM_80/SM_86/SM_87) fallback: Triton cannot compile/store fp8e4nv
-# (E4M3) on these architectures. The _quantize_k_cache_fast_kernel stores
-# quantized values to an fp8 output pointer, which fails at JIT time on Ampere.
-_USE_TRITON_KERNEL = True
-if torch.cuda.is_available():
-    _major, _minor = torch.cuda.get_device_capability(0)
-    if _major < 8 or (_major == 8 and _minor < 9):
-        _USE_TRITON_KERNEL = False
-
 
 def quantize_k_cache(cache_k):
-    if not _USE_TRITON_KERNEL:
-        # Use the existing _quantize_k_cache_ref (defined below) — pure PyTorch
-        return _quantize_k_cache_ref(cache_k)
     return _quantize_k_cache_fast_wrapped(cache_k)
-
-
-def _quantize_k_cache_fast_separate_ref(
-    k_nope: torch.Tensor, k_rope: torch.Tensor, group_size: int = 128
-):
-    """Pure-PyTorch separate K-cache quantization (Ampere fallback).
-
-    Same output format as _quantize_k_cache_fast_separate: two uint8 tensors
-    (nope_part: [nope_fp8 | scales_fp32], rope_part: [rope_bf16_bytes]).
-    """
-    num_tokens, dim_nope = k_nope.shape
-    _, dim_rope = k_rope.shape
-    num_tiles = dim_nope // group_size
-
-    nope_part_bytes = dim_nope + num_tiles * 4
-    rope_part_bytes = dim_rope * k_rope.element_size()
-
-    nope_part_u8 = torch.empty(
-        (num_tokens, nope_part_bytes), dtype=torch.uint8, device=k_nope.device
-    )
-    rope_part_u8 = torch.empty(
-        (num_tokens, rope_part_bytes), dtype=torch.uint8, device=k_rope.device
-    )
-
-    nope_q_view = nope_part_u8[:, :dim_nope].view(fp8_dtype)
-    nope_s_view = nope_part_u8[:, dim_nope:].view(torch.float32)
-    rope_view = rope_part_u8.view(torch.bfloat16)
-
-    fp8_max = torch.finfo(fp8_dtype).max
-    x_groups = k_nope.to(torch.float32).view(num_tokens, num_tiles, group_size)
-    y_s = x_groups.abs().amax(dim=-1) / fp8_max
-    y_q = torch.clamp(
-        x_groups * (1.0 / y_s).unsqueeze(-1),
-        torch.finfo(fp8_dtype).min,
-        fp8_max,
-    ).to(fp8_dtype)
-
-    nope_q_view.copy_(y_q.view(num_tokens, dim_nope))
-    nope_s_view.copy_(y_s)
-    rope_view.copy_(k_rope)
-
-    return (
-        nope_part_u8.view(num_tokens, 1, nope_part_bytes),
-        rope_part_u8.view(num_tokens, 1, rope_part_bytes),
-    )
 
 
 def quantize_k_cache_separate(
@@ -113,53 +56,6 @@ def quantize_k_cache_separate(
 
     return _quantize_k_cache_fast_separate(
         k_nope=k_nope_2d, k_rope=k_rope_2d, group_size=tile_size
-    ) if _USE_TRITON_KERNEL else _quantize_k_cache_fast_separate_ref(
-        k_nope=k_nope_2d, k_rope=k_rope_2d, group_size=tile_size
-    )
-
-
-def _quantize_k_cache_fast_separate_ref(
-    k_nope: torch.Tensor, k_rope: torch.Tensor, group_size: int = 128
-):
-    """Pure-PyTorch separate K-cache quantization (Ampere fallback).
-
-    Same output format as _quantize_k_cache_fast_separate: two uint8 tensors
-    (nope_part: [nope_fp8 | scales_fp32], rope_part: [rope_bf16_bytes]).
-    """
-    num_tokens, dim_nope = k_nope.shape
-    _, dim_rope = k_rope.shape
-    num_tiles = dim_nope // group_size
-
-    nope_part_bytes = dim_nope + num_tiles * 4
-    rope_part_bytes = dim_rope * k_rope.element_size()
-
-    nope_part_u8 = torch.empty(
-        (num_tokens, nope_part_bytes), dtype=torch.uint8, device=k_nope.device
-    )
-    rope_part_u8 = torch.empty(
-        (num_tokens, rope_part_bytes), dtype=torch.uint8, device=k_rope.device
-    )
-
-    nope_q_view = nope_part_u8[:, :dim_nope].view(fp8_dtype)
-    nope_s_view = nope_part_u8[:, dim_nope:].view(torch.float32)
-    rope_view = rope_part_u8.view(torch.bfloat16)
-
-    fp8_max = torch.finfo(fp8_dtype).max
-    x_groups = k_nope.to(torch.float32).view(num_tokens, num_tiles, group_size)
-    y_s = x_groups.abs().amax(dim=-1) / fp8_max
-    y_q = torch.clamp(
-        x_groups * (1.0 / y_s).unsqueeze(-1),
-        torch.finfo(fp8_dtype).min,
-        fp8_max,
-    ).to(fp8_dtype)
-
-    nope_q_view.copy_(y_q.view(num_tokens, dim_nope))
-    nope_s_view.copy_(y_s)
-    rope_view.copy_(k_rope)
-
-    return (
-        nope_part_u8.view(num_tokens, 1, nope_part_bytes),
-        rope_part_u8.view(num_tokens, 1, rope_part_bytes),
     )
 
 

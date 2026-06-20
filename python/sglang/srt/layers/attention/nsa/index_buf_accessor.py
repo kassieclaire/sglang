@@ -10,12 +10,6 @@ from sglang.srt.utils import is_hip
 _is_hip = is_hip()
 _is_fp8_fnuz = is_fp8_fnuz()
 
-# Ampere (SM < 89) cannot compile Triton kernels that load/store fp8e4nv
-# pointers (torch.float8_e4m3fn). _set_k_and_s_triton_kernel stores to an
-# fp8-viewed buffer, so it fails on Ampere. Route to the pure-PyTorch
-# `vanilla` path (SetK.torch_fast + SetS.torch_fast) on those GPUs.
-_USE_TRITON_KERNEL = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 9
-
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import NSATokenToKVPool
 
@@ -296,10 +290,6 @@ class SetS:
 class SetKAndS:
     @classmethod
     def execute(cls, *args, buf, **kwargs):
-        if not _USE_TRITON_KERNEL:
-            # Ampere fallback: pure-PyTorch path (SetK.torch_fast + SetS.torch_fast)
-            cls.vanilla(*args, **kwargs, buf=buf)
-            return
         if 0:
             # print("SetK, SetS comparison test")
             buf_cloned = buf.clone()
