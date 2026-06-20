@@ -287,6 +287,43 @@ class DeepSeekMxfp4MoEMethod:
             force_disable_v4_triton_kernels = lambda: False
             convert_v4_weights_to_triton_kernels = None
 
+        # NEW: V4 INT8 kernel path (experimental FP4->INT8 LUT).
+        # When SGLANG_V4_USE_INT8_KERNEL=1, pre-decode FP4 weights to INT8
+        # and use INT8 tensor cores instead of BF16. Origin: experimental.
+        try:
+            from sglang.srt.layers.quantization.v4_int8_kernels_moe import (
+                use_v4_int8_kernel,
+                convert_v4_weights_to_int8,
+            )
+        except Exception:
+            use_v4_int8_kernel = lambda: False
+            convert_v4_weights_to_int8 = None
+
+        _take_int8_path = use_v4_int8_kernel() and convert_v4_weights_to_int8 is not None
+        if _take_int8_path:
+            w13_raw = layer.w13_weight.data
+            w2_raw = layer.w2_weight.data
+            w13_scale_raw = layer.w13_weight_scale_inv.data
+            w2_scale_raw = layer.w2_weight_scale_inv.data
+
+            log_info_on_rank0(
+                logger,
+                f'[v4-int8] Decoding V4 MXFP4 weights to INT8 for tensor cores '
+                f'(layer: {self.prefix})...',
+            )
+            w13_i8, w13_s, w2_i8, w2_s = convert_v4_weights_to_int8(
+                w13_raw, w13_scale_raw, w2_raw, w2_scale_raw,
+            )
+            layer._v4_int8_w13 = w13_i8
+            layer._v4_int8_w13_scale = w13_s
+            layer._v4_int8_w2 = w2_i8
+            layer._v4_int8_w2_scale = w2_s
+            layer._v4_int8_intermediate_size = w2_raw.shape[2] * 2
+            layer._v4_int8_num_experts = w13_raw.shape[0]
+            layer._v4_int8_path = True
+            # Keep raw weights for CPU expert offloading (kt_ep_wrapper)
+            return
+
         _force_tk = use_v4_triton_kernels()
         _force_trtllm = force_disable_v4_triton_kernels()
         _take_tk_path = (
@@ -457,6 +494,45 @@ class DeepSeekMxfp4MoEMethod:
 
         hidden_states = dispatch_output.hidden_states
         topk_output = dispatch_output.topk_output
+
+        # NEW: V4 INT8 kernel path (experimental FP4->INT8 LUT).
+        # Dispatch before the triton_kernels path. Origin: experimental.
+        if getattr(layer, "_v4_int8_path", False):
+            from sglang.srt.layers.quantization.v4_int8_kernels_moe import (
+                apply_v4_int8_moe,
+            )
+            from sglang.srt.layers.moe.topk import TopKOutputChecker
+            if TopKOutputChecker.format_is_standard(topk_output):
+                topk_ids = topk_output.topk_ids
+                topk_weights = topk_output.topk_weights
+            else:
+                topk_ids = topk_output.topk_ids
+                topk_weights = topk_output.topk_weights
+            if not envs.SGLANG_OPT_MXFP4_SKIP_DISPATCHER_MAPPING.get():
+                local_expert_offset = layer.moe_ep_rank * layer.num_local_experts
+                topk_ids = torch.where(
+                    topk_ids >= 0,
+                    topk_ids + local_expert_offset,
+                    topk_ids,
+                )
+            rsf = layer.moe_runner_config.routed_scaling_factor
+            output = apply_v4_int8_moe(
+                hidden_states=hidden_states,
+                w13_int8=layer._v4_int8_w13,
+                w13_scale=layer._v4_int8_w13_scale,
+                w2_int8=layer._v4_int8_w2,
+                w2_scale=layer._v4_int8_w2_scale,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                intermediate_size=layer._v4_int8_intermediate_size,
+                num_experts=layer._v4_int8_num_experts,
+                routed_scaling_factor=1.0,
+                swiglu_limit=layer.moe_runner_config.swiglu_limit,
+            )
+            if not envs.SGLANG_OPT_MXFP4_FUSE_RSF_SHARED_ADD.get():
+                if rsf is not None and rsf != 1.0:
+                    output.mul_(rsf)
+            return StandardCombineInput(hidden_states=output)
 
         # NEW (2026-04-29): V4 triton_kernels MoE path. Origin: sglang 本身.
         # Must dispatch before accessing layer.w13_weight (we deleted it
