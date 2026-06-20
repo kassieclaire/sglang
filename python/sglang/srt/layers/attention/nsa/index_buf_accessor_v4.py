@@ -11,6 +11,16 @@ from sglang.srt.layers.quantization.fp8_kernel import is_fp8_fnuz
 
 fp8_dtype = torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
 
+# Ampere (SM_80/SM_86/SM_87) fallback: Triton cannot compile fp8e4nv (E4M3)
+# load/store on these architectures, so the _set_k_and_s_triton_kernel (which
+# writes FP8 quantized K-cache into the paged buffer) fails at JIT time.
+# On Ampere we delegate to the pure-PyTorch _set_k_and_s_torch implementation.
+_USE_TRITON_KERNEL = True
+if torch.cuda.is_available():
+    _major, _minor = torch.cuda.get_device_capability(0)
+    if _major < 8 or (_major == 8 and _minor < 9):
+        _USE_TRITON_KERNEL = False
+
 
 @dataclass
 class NopeFp8RopeBf16Pack:
@@ -36,7 +46,11 @@ class NopeFp8RopeBf16Pack:
 class SetKAndS:
     @classmethod
     def execute(cls, pool, buf, loc, nope_fp8_rope_bf16_pack: NopeFp8RopeBf16Pack):
-        cls.triton(pool, buf, loc, nope_fp8_rope_bf16_pack)
+        # Ampere fallback: use pure-PyTorch path (Triton kernel can't compile fp8e4nv)
+        if _USE_TRITON_KERNEL:
+            cls.triton(pool, buf, loc, nope_fp8_rope_bf16_pack)
+        else:
+            cls.torch(pool, buf, loc, nope_fp8_rope_bf16_pack)
 
     @classmethod
     def torch(cls, pool, buf, loc, nope_fp8_rope_bf16_pack: NopeFp8RopeBf16Pack):

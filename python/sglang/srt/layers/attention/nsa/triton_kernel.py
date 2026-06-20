@@ -13,6 +13,15 @@ from sglang.srt.layers.quantization.fp8_kernel import is_fp8_fnuz
 
 fp8_dtype = torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
 
+# Ampere (SM_80/SM_86/SM_87) fallback: Triton cannot compile/store fp8e4nv
+# (E4M3) on these architectures. The _act_quant_kernel stores quantized
+# values to an fp8 output pointer, which fails at JIT time on Ampere.
+_USE_TRITON_KERNEL = True
+if torch.cuda.is_available():
+    _major, _minor = torch.cuda.get_device_capability(0)
+    if _major < 8 or (_major == 8 and _minor < 9):
+        _USE_TRITON_KERNEL = False
+
 
 # Triton implementation
 @triton.jit
@@ -129,6 +138,11 @@ def act_quant(
     grid = (triton.cdiv(M, BLOCK_M), triton.cdiv(N, block_size))
     round_scale = scale_fmt is not None
 
+    # Ampere fallback: pure-PyTorch activation quantization
+    if not _USE_TRITON_KERNEL:
+        _act_quant_torch(x_flat, y_flat, s_flat, M, N, block_size, round_scale)
+        return y, s  # return original-shape tensors (not the flattened views)
+
     if round_scale:
         num_stages = 1 if _is_hip() else 0
     else:
@@ -148,3 +162,39 @@ def act_quant(
     )
 
     return y, s
+
+
+def _act_quant_torch(
+    x_flat: torch.Tensor,
+    y_flat: torch.Tensor,
+    s_flat: torch.Tensor,
+    M: int,
+    N: int,
+    block_size: int,
+    round_scale: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Pure-PyTorch activation quantization (Ampere fallback).
+
+    Mirrors _act_quant_kernel: per-group (block_size) FP8 E4M3 quantization
+    with optional power-of-2 rounding of the scale.
+    """
+    fp8_min = -448.0
+    fp8_max = 448.0
+    fp8_max_inv = 1.0 / fp8_max
+
+    num_groups = N // block_size
+    x_groups = x_flat.view(M, num_groups, block_size).to(torch.float32)
+
+    amax = x_groups.abs().amax(dim=-1)  # [M, num_groups]
+    amax = torch.clamp(amax, min=1e-4)
+
+    if round_scale:
+        scale = torch.pow(2.0, torch.ceil(torch.log2(amax * fp8_max_inv)))
+    else:
+        scale = amax * fp8_max_inv
+
+    y_groups = torch.clamp(x_groups / scale.unsqueeze(-1), fp8_min, fp8_max)
+    y_flat.copy_(y_groups.view(M, N).to(fp8_dtype))
+    s_flat.copy_(scale)
+
+    return y_flat.view_as(y_flat), s_flat

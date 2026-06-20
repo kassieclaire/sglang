@@ -20,6 +20,15 @@ FP8_DS_MLA_SCALE_GROUP = 64
 FP8_DS_MLA_SCALE_BYTES = 8
 FP8_DS_MLA_TOKEN_BYTES = 576
 
+# Ampere (SM_80/SM_86/SM_87) fallback: Triton cannot load fp8e4nv (E4M3)
+# pointers on these architectures, so the _decode_sparse_attention_fp8_kernel
+# fails at JIT time. On Ampere we use the pure-PyTorch decode_sparse_attention_torch.
+_USE_TRITON_KERNEL = True
+if torch.cuda.is_available():
+    _major, _minor = torch.cuda.get_device_capability(0)
+    if _major < 8 or (_major == 8 and _minor < 9):
+        _USE_TRITON_KERNEL = False
+
 
 @triton.jit
 def _decode_sparse_attention_fp8_kernel(
@@ -231,6 +240,14 @@ def decode_sparse_attention_triton(
       swa_lens   : (N_tokens,) int32
       out        : (N_tokens, num_heads, 512) bf16, written in place
     """
+    # Ampere fallback: Triton cannot load fp8e4nv pointers on SM < 8.9.
+    if not _USE_TRITON_KERNEL:
+        decode_sparse_attention_torch(
+            q, swa_cache, swa_indices, swa_lens, scale,
+            attn_sink, out, extra_cache, extra_indices, extra_lens,
+        )
+        return
+
     if swa_indices.ndim == 3:
         swa_indices = swa_indices.squeeze(1)
     if extra_indices is not None and extra_indices.ndim == 3:
@@ -305,3 +322,243 @@ def decode_sparse_attention_triton(
         LOG2E_CONST=LOG2E,
         num_warps=8,
     )
+
+
+@torch.no_grad()
+def decode_sparse_attention_torch(
+    q: torch.Tensor,
+    swa_cache: torch.Tensor,
+    swa_indices: torch.Tensor,
+    swa_lens: torch.Tensor,
+    scale: float,
+    attn_sink: torch.Tensor | None,
+    out: torch.Tensor,
+    extra_cache: torch.Tensor | None = None,
+    extra_indices: torch.Tensor | None = None,
+    extra_lens: torch.Tensor | None = None,
+) -> None:
+    """Pure-PyTorch V4 sparse FP8 MLA decode (Ampere fallback).
+
+    Mirrors _decode_sparse_attention_fp8_kernel: loads the packed uint8 KV
+    cache, dequantizes the FP8 nope part (448 dims, UE8M0 per-64-group scale)
+    and BF16 rope part (64 dims), then runs standard softmax attention with
+    the sparse (top-k) index selection. Processes one token at a time.
+    """
+    if swa_indices.ndim == 3:
+        swa_indices = swa_indices.squeeze(1)
+    if extra_indices is not None and extra_indices.ndim == 3:
+        extra_indices = extra_indices.squeeze(1)
+
+    num_tokens, num_heads, head_dim = q.shape
+    if num_tokens == 0:
+        return
+
+    has_extra = (
+        extra_cache is not None
+        and extra_indices is not None
+        and extra_lens is not None
+    )
+    if not has_extra:
+        extra_cache = swa_cache
+        extra_indices = swa_indices[:, :1]
+        extra_lens = swa_lens
+
+    device = q.device
+    fp8_dim = FP8_DS_MLA_FP8_DIM  # 448
+    rope_dim = head_dim - fp8_dim  # 64
+    scale_group = FP8_DS_MLA_SCALE_GROUP  # 64
+    num_scale_groups = fp8_dim // scale_group  # 7
+
+    sm_scale_log2 = scale * LOG2E
+
+    # pre-compute fp8 / bf16 / u8 views of the caches
+    swa_u8 = swa_cache if swa_cache.dtype == torch.uint8 else swa_cache.view(torch.uint8)
+    # IMPORTANT: swa_cache is a 3D view [num_pages, swa_window, k_cache_total_dim]
+    # of the underlying 2D buffer [num_pages, bytes_per_page_padded]. The 3D view's
+    # stride(0) = bytes_per_page_padded (149760), which includes 256 bytes of padding
+    # per page. When we reshape(-1) to flatten, PyTorch creates a COPY that EXCLUDES
+    # the padding (since the tensor is non-contiguous w.r.t. the 3D shape). So the
+    # flattened copy has stride = swa_window * k_cache_total_dim = 256*584 = 149504
+    # (no padding). We must use this unpadded stride for all offset computations.
+    swa_unpadded_stride = swa_cache.shape[1] * swa_cache.shape[2]
+    swa_fp8_flat = swa_u8.view(torch.float8_e4m3fn).reshape(-1)
+    swa_bf16_flat = swa_u8.view(torch.bfloat16).reshape(-1)
+    swa_u8_flat = swa_u8.reshape(-1)
+    swa_block_size = swa_cache.shape[1]
+    swa_stride_block_bytes = swa_unpadded_stride  # 256*584 = 149504 (no padding in flattened copy)
+
+    if has_extra:
+        extra_u8 = (
+            extra_cache
+            if extra_cache.dtype == torch.uint8
+            else extra_cache.view(torch.uint8)
+        )
+        extra_fp8_flat = extra_u8.view(torch.float8_e4m3fn).reshape(-1)
+        extra_bf16_flat = extra_u8.view(torch.bfloat16).reshape(-1)
+        extra_u8_flat = extra_u8.reshape(-1)
+        extra_block_size = extra_cache.shape[1]
+        extra_stride_block_bytes = extra_block_size * extra_cache.shape[2]
+    else:
+        # defaults (never used since use_extra is all-False, but needed for torch.where)
+        extra_fp8_flat = swa_fp8_flat
+        extra_bf16_flat = swa_bf16_flat
+        extra_u8_flat = swa_u8_flat
+        extra_block_size = swa_block_size
+        extra_stride_block_bytes = swa_stride_block_bytes
+
+    # pre-build arange tensors
+    arange_fp8 = torch.arange(fp8_dim, device=device)
+    arange_rope = torch.arange(rope_dim, device=device)
+    arange_groups = torch.arange(num_scale_groups, device=device)
+
+    for t in range(num_tokens):
+        swa_len_t = int(swa_lens[t].item())
+        extra_len_t = int(extra_lens[t].item()) if has_extra else 0
+        total_len_t = extra_len_t + swa_len_t
+        if total_len_t == 0:
+            out[t] = 0
+            continue
+
+        q_t = q[t].to(torch.float32)  # [num_heads, 512]
+
+        # gather block/pos for extra and swa tokens
+        if extra_len_t > 0:
+            e_idx = extra_indices[t, :extra_len_t]
+            e_block = e_idx // extra_block_size
+            e_pos = e_idx - e_block * extra_block_size
+            e_token_base = (
+                e_block * extra_stride_block_bytes
+                + e_pos * FP8_DS_MLA_TOKEN_BYTES
+            )
+        if swa_len_t > 0:
+            s_idx = swa_indices[t, :swa_len_t]
+            s_block = s_idx // swa_block_size
+            s_pos = s_idx - s_block * swa_block_size
+            s_token_base = (
+                s_block * swa_stride_block_bytes
+                + s_pos * FP8_DS_MLA_TOKEN_BYTES
+            )
+
+        # concatenate extra + swa
+        if extra_len_t > 0 and swa_len_t > 0:
+            token_base = torch.cat([e_token_base, s_token_base])
+            use_extra = torch.cat(
+                [
+                    torch.ones(extra_len_t, dtype=torch.bool, device=device),
+                    torch.zeros(swa_len_t, dtype=torch.bool, device=device),
+                ]
+            )
+            block_ids = torch.cat([e_block, s_block])
+            pos_ids = torch.cat([e_pos, s_pos])
+        elif extra_len_t > 0:
+            token_base = e_token_base
+            use_extra = torch.ones(extra_len_t, dtype=torch.bool, device=device)
+            block_ids = e_block
+            pos_ids = e_pos
+        else:
+            token_base = s_token_base
+            use_extra = torch.zeros(swa_len_t, dtype=torch.bool, device=device)
+            block_ids = s_block
+            pos_ids = s_pos
+
+        kv_len = total_len_t
+
+        # --- load scales (UE8M0, 7 groups per token) ---
+        # scale_offset = block * stride_block_bytes + block_size * TOKEN_BYTES
+        #              + pos * SCALE_BYTES + group
+        stride_per_tok = torch.where(
+            use_extra, extra_stride_block_bytes, swa_stride_block_bytes
+        )
+        bs_per_tok = torch.where(use_extra, extra_block_size, swa_block_size)
+        scale_base = (
+            block_ids * stride_per_tok
+            + bs_per_tok * FP8_DS_MLA_TOKEN_BYTES
+            + pos_ids * FP8_DS_MLA_SCALE_BYTES
+        )  # [kv_len]
+        scale_offsets = scale_base.unsqueeze(-1) + arange_groups.unsqueeze(0)
+        # gather: use clamped indices to avoid OOB in the unused branch
+        so_flat = scale_offsets.reshape(-1).long()
+        swa_s = swa_u8_flat[so_flat.clamp(max=swa_u8_flat.numel() - 1)]
+        gathered = swa_s
+        if has_extra:
+            extra_s = extra_u8_flat[so_flat.clamp(max=extra_u8_flat.numel() - 1)]
+            gathered = torch.where(
+                use_extra.unsqueeze(-1).expand_as(scale_offsets).reshape(-1),
+                extra_s,
+                swa_s,
+            )
+        gathered_scales = gathered.reshape(kv_len, num_scale_groups)
+        fp8_scale = torch.pow(2.0, gathered_scales.to(torch.float32) - 127.0)
+
+        # --- load FP8 nope part (448 dims) and dequantize ---
+        nope_offsets = token_base.unsqueeze(-1) + arange_fp8.unsqueeze(0)
+        no_flat = nope_offsets.reshape(-1).long()
+        swa_n = swa_fp8_flat[no_flat.clamp(max=swa_fp8_flat.numel() - 1)].to(
+            torch.float32
+        )
+        nope_fp8 = swa_n
+        if has_extra:
+            extra_n = extra_fp8_flat[no_flat.clamp(max=extra_fp8_flat.numel() - 1)].to(
+                torch.float32
+            )
+            nope_fp8 = torch.where(
+                use_extra.unsqueeze(-1).expand_as(nope_offsets).reshape(-1),
+                extra_n,
+                swa_n,
+            )
+        nope_fp8 = nope_fp8.reshape(kv_len, fp8_dim)
+        nope_dequant = nope_fp8 * fp8_scale.repeat_interleave(scale_group, dim=1)
+
+        # --- load BF16 rope part (64 dims) ---
+        rope_offsets = (
+            (token_base.unsqueeze(-1) + fp8_dim) // 2 + arange_rope.unsqueeze(0)
+        )
+        ro_flat = rope_offsets.reshape(-1).long()
+        swa_r = swa_bf16_flat[ro_flat.clamp(max=swa_bf16_flat.numel() - 1)].to(
+            torch.float32
+        )
+        rope_vals = swa_r
+        if has_extra:
+            extra_r = extra_bf16_flat[
+                ro_flat.clamp(max=extra_bf16_flat.numel() - 1)
+            ].to(torch.float32)
+            rope_vals = torch.where(
+                use_extra.unsqueeze(-1).expand_as(rope_offsets).reshape(-1),
+                extra_r,
+                swa_r,
+            )
+        rope_vals = rope_vals.reshape(kv_len, rope_dim)
+
+        # full K: [kv_len, 512]
+        k = torch.cat([nope_dequant, rope_vals], dim=-1)
+
+        # --- attention ---
+        # torch.softmax uses natural exp. The Triton kernel uses exp2 with
+        # sm_scale_log2 = scale*LOG2E; since exp2(x*LOG2E) = exp(x), the
+        # equivalent natural-exp scale is just `scale`.
+        qk = torch.mm(q_t, k.t()) * scale  # [num_heads, kv_len]
+
+        if attn_sink is not None:
+            # Sink logit in natural-exp space is the raw sink value.
+            # (Triton: sink*LOG2E in base-2  ==  sink in natural exp.)
+            sink_logit = attn_sink[:num_heads].to(torch.float32)  # [num_heads]
+            qk_aug = torch.cat([sink_logit.unsqueeze(1), qk], dim=1)
+        else:
+            qk_aug = qk
+
+        attn = torch.softmax(qk_aug, dim=-1)  # [num_heads, kv_len+1?]
+
+        if attn_sink is not None:
+            # Sink value is zero (Triton kernel initializes acc=0, so the
+            # sink contributes to the denominator only, not the numerator).
+            sink_v = torch.zeros(
+                num_heads, 1, head_dim, device=device, dtype=torch.float32
+            )
+            v = torch.cat(
+                [sink_v, k.unsqueeze(0).expand(num_heads, -1, -1)], dim=1
+            )
+        else:
+            v = k.unsqueeze(0).expand(num_heads, -1, -1)
+
+        out_t = torch.bmm(attn.unsqueeze(1), v).squeeze(1)  # [num_heads, 512]
+        out[t] = out_t.to(torch.bfloat16)
