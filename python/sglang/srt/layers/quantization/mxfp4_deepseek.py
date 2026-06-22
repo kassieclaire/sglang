@@ -288,18 +288,20 @@ class DeepSeekMxfp4MoEMethod:
             convert_v4_weights_to_triton_kernels = None
 
         # NEW: V4 INT8 kernel path (experimental FP4->INT8 LUT).
-        # When SGLANG_V4_USE_INT8_KERNEL=1, pre-decode FP4 weights to INT8
-        # and use INT8 tensor cores instead of BF16. Origin: experimental.
+        # When SGLANG_V4_USE_INT8_KERNEL=1, convert scales to FP32 (halved)
+        # and use INT8 tensor cores with on-the-fly FP4 decode. Weights stay
+        # nibble-packed FP4 (4-bit) in memory -- NO memory overhead.
+        # Origin: experimental.
         try:
             from sglang.srt.layers.quantization.v4_int8_kernels_moe import (
                 use_v4_int8_kernel,
-                convert_v4_weights_to_int8,
+                prepare_v4_scales_to_int8,
             )
         except Exception:
             use_v4_int8_kernel = lambda: False
-            convert_v4_weights_to_int8 = None
+            prepare_v4_scales_to_int8 = None
 
-        _take_int8_path = use_v4_int8_kernel() and convert_v4_weights_to_int8 is not None
+        _take_int8_path = use_v4_int8_kernel() and prepare_v4_scales_to_int8 is not None
         if _take_int8_path:
             w13_raw = layer.w13_weight.data
             w2_raw = layer.w2_weight.data
@@ -308,16 +310,15 @@ class DeepSeekMxfp4MoEMethod:
 
             log_info_on_rank0(
                 logger,
-                f'[v4-int8] Decoding V4 MXFP4 weights to INT8 for tensor cores '
-                f'(layer: {self.prefix})...',
+                f'[v4-int8] Preparing halved FP32 scales for on-the-fly FP4->INT8 '
+                f'decode (layer: {self.prefix}). Weights stay 4-bit FP4.',
             )
-            w13_i8, w13_s, w2_i8, w2_s = convert_v4_weights_to_int8(
-                w13_raw, w13_scale_raw, w2_raw, w2_scale_raw,
-            )
-            layer._v4_int8_w13 = w13_i8
-            layer._v4_int8_w13_scale = w13_s
-            layer._v4_int8_w2 = w2_i8
-            layer._v4_int8_w2_scale = w2_s
+            # Only convert scales (E8M0 -> FP32 x0.5). Weights stay nibble-packed.
+            w13_s, w2_s = prepare_v4_scales_to_int8(w13_scale_raw, w2_scale_raw)
+            layer._v4_int8_w13 = w13_raw        # [E, 2*N, K//2] uint8 (FP4)
+            layer._v4_int8_w13_scale = w13_s     # [E, 2*N, K//32] fp32 (halved)
+            layer._v4_int8_w2 = w2_raw           # [E, K, N//2] uint8 (FP4)
+            layer._v4_int8_w2_scale = w2_s       # [E, K, N//32] fp32 (halved)
             layer._v4_int8_intermediate_size = w2_raw.shape[2] * 2
             layer._v4_int8_num_experts = w13_raw.shape[0]
             layer._v4_int8_path = True
@@ -518,9 +519,9 @@ class DeepSeekMxfp4MoEMethod:
             rsf = layer.moe_runner_config.routed_scaling_factor
             output = apply_v4_int8_moe(
                 hidden_states=hidden_states,
-                w13_int8=layer._v4_int8_w13,
+                w13_weight=layer._v4_int8_w13,
                 w13_scale=layer._v4_int8_w13_scale,
-                w2_int8=layer._v4_int8_w2,
+                w2_weight=layer._v4_int8_w2,
                 w2_scale=layer._v4_int8_w2_scale,
                 topk_weights=topk_weights,
                 topk_ids=topk_ids,
@@ -532,6 +533,12 @@ class DeepSeekMxfp4MoEMethod:
             if not envs.SGLANG_OPT_MXFP4_FUSE_RSF_SHARED_ADD.get():
                 if rsf is not None and rsf != 1.0:
                     output.mul_(rsf)
+            # Increment the code-path checker to satisfy the 2604B assertion
+            # in deepseek_v4.py:1237 (same as the trtllm path at line 669).
+            if envs.SGLANG_DSV4_2604_SUBMODE.get() == "2604B" and (
+                self._gemm1_clamp_limit_tensor is not None
+            ):
+                deepseek_v4_moe_code_path_checker.observed += 1
             return StandardCombineInput(hidden_states=output)
 
         # NEW (2026-04-29): V4 triton_kernels MoE path. Origin: sglang 本身.
